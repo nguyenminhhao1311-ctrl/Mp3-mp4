@@ -1,0 +1,187 @@
+name: Build Android APK (FFmpeg 1080p)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract source ZIP automatically
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v unzip >/dev/null 2>&1 || (sudo apt-get update -y && sudo apt-get install -y unzip)
+          ZIP_FILE=$(ls -1 *.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting: $ZIP_FILE"
+            unzip -o "$ZIP_FILE"
+          fi
+          if [ ! -f "settings.gradle.kts" ]; then
+            SUB_DIR=$(find . -maxdepth 2 -name "settings.gradle.kts" -printf '%h\n' | head -n 1 || true)
+            if [ -n "$SUB_DIR" ] && [ "$SUB_DIR" != "." ]; then
+              cp -rf "$SUB_DIR"/. .
+            fi
+          fi
+          test -f settings.gradle.kts || { echo "ERROR: Khong tim thay settings.gradle.kts"; exit 1; }
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Cache FFmpeg Android binary (arm64-v8a)
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+          key: ffmpeg-7.1-x264-arm64-v8a-v3
+
+      - name: Build minimal FFmpeg + x264 for Android arm64-v8a
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y pkg-config make git file
+
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          echo "Using NDK: $NDK_DIR"
+
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          API=24
+          TARGET=aarch64-linux-android
+
+          export CC="$TOOLCHAIN/bin/${TARGET}${API}-clang"
+          export CXX="$TOOLCHAIN/bin/${TARGET}${API}-clang++"
+          export AR="$TOOLCHAIN/bin/llvm-ar"
+          export AS="$CC"
+          export LD="$TOOLCHAIN/bin/ld"
+          export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+          export NM="$TOOLCHAIN/bin/llvm-nm"
+
+          WORK="/tmp/ffmpeg-android-build"
+          PREFIX="$WORK/prefix"
+          rm -rf "$WORK"
+          mkdir -p "$WORK" "$PREFIX"
+
+          git clone --depth 1 https://code.videolan.org/videolan/x264.git "$WORK/x264" || \
+            git clone --depth 1 https://github.com/mirror/x264.git "$WORK/x264"
+          cd "$WORK/x264"
+          ./configure \
+            --prefix="$PREFIX" \
+            --host=aarch64-linux-android \
+            --sysroot="$TOOLCHAIN/sysroot" \
+            --enable-static \
+            --disable-cli \
+            --disable-opencl \
+            --enable-pic \
+            --disable-asm \
+            --extra-cflags="-O2 -fPIC"
+          make -j"$(nproc)"
+          make install
+          sed -i 's/-lpthread//g' "$PREFIX/lib/pkgconfig/x264.pc"
+
+          git clone --depth 1 --branch n7.1 https://github.com/FFmpeg/FFmpeg.git "$WORK/ffmpeg"
+          cd "$WORK/ffmpeg"
+          PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" ./configure \
+            --prefix="$PREFIX" \
+            --target-os=android \
+            --arch=aarch64 \
+            --cpu=armv8-a \
+            --enable-cross-compile \
+            --cc="$CC" \
+            --cxx="$CXX" \
+            --ar="$AR" \
+            --nm="$NM" \
+            --ranlib="$RANLIB" \
+            --strip="$STRIP" \
+            --sysroot="$TOOLCHAIN/sysroot" \
+            --extra-cflags="-O2 -fPIE -I$PREFIX/include" \
+            --extra-ldflags="-L$PREFIX/lib -pie -Wl,-z,max-page-size=16384 -lm -ldl" \
+            --pkg-config="$(which pkg-config)" \
+            --pkg-config-flags="--static" \
+            --enable-gpl \
+            --enable-libx264 \
+            --disable-programs \
+            --enable-ffmpeg \
+            --disable-doc \
+            --disable-debug \
+            --disable-shared \
+            --enable-static \
+            --disable-asm \
+            --disable-avdevice \
+            --disable-postproc \
+            --disable-network \
+            --disable-zlib \
+            --disable-bzlib \
+            --disable-iconv \
+            --disable-lzma \
+            --disable-sdl2 \
+            --disable-xlib \
+            --disable-libxcb \
+            --disable-everything \
+            --enable-protocol=file,pipe \
+            --enable-demuxer=mp3,mov,image2,bmp_pipe,aac,wav,flac,ogg,matroska \
+            --enable-muxer=mp4 \
+            --enable-decoder=mp3,mp3float,bmp,h264,aac,pcm_s16le,pcm_s24le,flac,vorbis,opus \
+            --enable-encoder=libx264,aac \
+            --enable-parser=mpegaudio,h264,aac,flac,opus,vorbis \
+            --enable-bsf=aac_adtstoasc,extract_extradata,h264_mp4toannexb,dump_extra \
+            --enable-filter=buffer,buffersink,abuffer,abuffersink,scale,format,aformat,fps,setsar,null,anull,aresample,copy,acopy
+
+          make -j"$(nproc)"
+          "$STRIP" ffmpeg
+
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          cp ffmpeg "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmpeg.so"
+          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmpeg.so"
+
+      - name: Accept Android SDK licenses & generate keystore
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          keytool -genkeypair -v \
+            -keystore /tmp/release.jks \
+            -storepass mp3tomp4pass \
+            -keypass mp3tomp4pass \
+            -alias mp3tomp4 \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=MP3ToMP4, OU=App, O=Personal, L=VN, S=VN, C=VN"
+
+      - name: Build Release APK
+        env:
+          KEYSTORE_PATH: /tmp/release.jks
+          KEYSTORE_PASS: mp3tomp4pass
+          KEY_ALIAS: mp3tomp4
+          KEY_PASS: mp3tomp4pass
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk MP3-to-MP4-1080p.apk
+          ls -lh MP3-to-MP4-1080p.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MP3-to-MP4-1080p-APK
+          path: MP3-to-MP4-1080p.apk
+          retention-days: 30
